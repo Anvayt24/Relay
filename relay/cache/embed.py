@@ -24,6 +24,7 @@ import hashlib
 import itertools
 import logging
 import math
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Protocol
 
@@ -35,6 +36,10 @@ DIMENSIONS = 384
 # running in total before a new one is refused at once.
 THREADS = 2
 MAX_IN_FLIGHT = 16
+# After this long with no embedding, run a throwaway one so the model stays warm. Measured on
+# the real stack: after about a minute idle the next embedding took longer than the router's
+# 0.5 s timeout (the model had gone cold again), while gaps of 20 s were always fast.
+KEEP_WARM_S = 15.0
 
 
 class EmbedderBusy(RuntimeError):
@@ -90,6 +95,7 @@ class FastEmbedder:
         # thread already running the job, so without a cap a slow spell builds a backlog in
         # which every later embedding times out too (found in review).
         self._in_flight = 0
+        self._last_used = 0.0  # time.monotonic() of the last real embedding
 
     @property
     def ready(self) -> bool:
@@ -107,7 +113,8 @@ class FastEmbedder:
         self._model = model
 
     def start_in_background(self) -> asyncio.Task[None]:
-        """Load the model without delaying startup. Relay must come up fast (health checks
+        """Load the model without delaying startup, then keep it warm until the task is
+        cancelled (the app cancels it at shutdown). Relay must come up fast (health checks
         time out) even if the model is slow to download or missing: until it is ready, the
         semantic layer is simply skipped, and a load failure leaves it off (degradation
         matrix: "embedding model fails to load: semantic cache disabled")."""
@@ -118,8 +125,26 @@ class FastEmbedder:
                 logger.info("embedding model %s loaded", MODEL_NAME)
             except Exception:
                 logger.exception("embedding model failed to load: semantic cache disabled")
+                return
+            await self.keep_warm()
 
         return asyncio.create_task(load(), name="relay-embedder-load")
+
+    async def keep_warm(self) -> None:
+        """Run a throwaway embedding whenever the model has sat idle for ``KEEP_WARM_S``, so
+        the first request after a quiet spell isn't the one that pays for a cold model. It
+        stays out of the way: it skips while requests are embedding, and it isn't counted
+        against ``MAX_IN_FLIGHT``, so it can never make a request see ``EmbedderBusy``."""
+        loop = asyncio.get_running_loop()
+        while True:
+            await asyncio.sleep(KEEP_WARM_S)
+            idle = time.monotonic() - self._last_used >= KEEP_WARM_S
+            if self._model is None or self._in_flight > 0 or not idle:
+                continue
+            try:
+                await loop.run_in_executor(self._pool, self._embed_sync, "keep warm")
+            except Exception:  # keeping warm is best effort; requests still work without it
+                logger.warning("keep-warm embedding failed", exc_info=True)
 
     def _load(self) -> Any:
         from fastembed import TextEmbedding
@@ -138,6 +163,7 @@ class FastEmbedder:
             raise EmbedderBusy(f"{self._in_flight} embeddings already in flight")
         loop = asyncio.get_running_loop()
         self._in_flight += 1
+        self._last_used = time.monotonic()
         job = self._pool.submit(self._embed_sync, text)
         # Released when the *job* ends (back on the loop's thread), not when the caller stops
         # waiting: that is what makes the cap count real work.
