@@ -84,6 +84,25 @@ class PolicyBundle(BaseModel):
         return cls.model_validate_json(text)
 
 
+def load_stored_bundle(stored_json: str, stored_sha256: str) -> PolicyBundle:
+    """A bundle read back from the store, after checking it against the hash saved with it.
+
+    The hash is checked over the routes **as they were stored**, not over the bundle parsed
+    with today's schema: parsing fills in fields added since the bundle was saved, so hashing
+    the parsed bundle made every upgrade that adds a config field reject every stored bundle
+    (found on the dev stack). Stored JSON is canonicalized the same way ``content_sha256`` is
+    (sorted keys, no spaces), so a bundle saved and read by the same version hashes the same.
+
+    A BundleError, like every other "this bundle can't be applied": the poller then counts it
+    as invalid_bundle, not as the store being down (found in review)."""
+    bundle = PolicyBundle.from_json(stored_json)
+    routes = json.loads(stored_json)["routes"]
+    blob = json.dumps(routes, sort_keys=True, separators=(",", ":"))
+    if hashlib.sha256(blob.encode("utf-8")).hexdigest() != stored_sha256:
+        raise BundleError(f"bundle {bundle.version}: stored content does not match its hash")
+    return bundle
+
+
 def next_version(existing: list[str], today: date | None = None) -> str:
     """``YYYY-MM-DD.N``: the next free N for today (e.g. "2026-10-20.3")."""
     day = (today or datetime.now(UTC).date()).isoformat()

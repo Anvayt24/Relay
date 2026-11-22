@@ -1,5 +1,7 @@
 """Policy bundles, the pointer transitions, and the runtime, without HTTP."""
 
+import hashlib
+import json
 from datetime import date
 
 import pytest
@@ -16,6 +18,7 @@ from relay.policy.bundle import (
     artifacts,
     effective_config,
     from_config,
+    load_stored_bundle,
     next_version,
 )
 from relay.policy.control import ControlError, Pointer
@@ -325,3 +328,38 @@ async def test_an_unexpected_error_while_applying_keeps_the_policy_and_the_polle
     fail = False
     assert await poller.refresh() is True  # the next poll still applies the pointer
     assert rt.snapshot().active.version == V1
+
+
+# Found on the dev stack: a bundle saved before a new config field (one with a default) was
+# added was refused with "stored content does not match its hash" on every poll, because the
+# check re-parsed the stored JSON with today's schema, which fills in the new field, and hashed
+# that. Any upgrade that adds a field would have invalidated every stored bundle.
+
+
+def _saved_by_an_older_relay(b: PolicyBundle, missing: str) -> tuple[str, str]:
+    """``b`` as an older Relay stored it: without the field ``missing``, which that version
+    did not have yet, and with the hash it saved alongside (its routes, as canonical JSON)."""
+    stored = json.loads(b.to_json())
+    for route in stored["routes"].values():
+        del route[missing]
+    blob = json.dumps(stored["routes"], sort_keys=True, separators=(",", ":"))
+    return json.dumps(stored), hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def test_a_stored_bundle_loads_back_unchanged() -> None:
+    b = v1()
+    assert load_stored_bundle(b.to_json(), b.content_sha256) == b
+
+
+def test_a_bundle_saved_before_a_new_config_field_still_loads() -> None:
+    stored, sha256 = _saved_by_an_older_relay(v1(), "max_fallback_hops")
+    loaded = load_stored_bundle(stored, sha256)
+    assert loaded.routes == v1().routes  # the new field takes its default
+
+
+def test_a_bundle_whose_stored_routes_were_changed_is_refused() -> None:
+    b = v1()
+    stored = json.loads(b.to_json())
+    next(iter(stored["routes"].values()))["max_fallback_hops"] = 0
+    with pytest.raises(BundleError, match="does not match its hash"):
+        load_stored_bundle(json.dumps(stored), b.content_sha256)
