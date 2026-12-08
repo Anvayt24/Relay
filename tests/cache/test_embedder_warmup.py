@@ -3,6 +3,7 @@ first embedding exceeded the router's timeout and the first request fell back to
 
 import asyncio
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -77,3 +78,45 @@ async def test_a_backlog_is_refused_at_once_and_drains_when_the_jobs_end() -> No
     assert embedder._in_flight == 0
     assert await embedder.embed("now there is room") == [1.0, 0.0]
     await embedder.close()
+
+
+# Found on the real stack: after about a minute with no requests the model went cold again, and
+# the next embedding took longer than the router's 0.5 s timeout, so that request fell back to
+# the strong model. The warm-up at start covers only the first request after a restart.
+
+
+async def test_an_idle_model_is_kept_warm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(embed, "KEEP_WARM_S", 0.05)
+    model = FakeModel()
+    embedder = FastEmbedder()
+    embedder._model = model
+    task = asyncio.create_task(embedder.keep_warm())
+    await asyncio.sleep(0.3)
+    task.cancel()
+    assert ["keep warm"] in model.calls
+
+
+async def test_a_model_in_use_gets_no_extra_embedding(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(embed, "KEEP_WARM_S", 0.05)
+    model = FakeModel()
+    embedder = FastEmbedder()
+    embedder._model = model
+    embedder._last_used = time.monotonic() + 1000  # requests keep it warm already
+    task = asyncio.create_task(embedder.keep_warm())
+    await asyncio.sleep(0.3)
+    task.cancel()
+    assert model.calls == []
+
+
+async def test_loading_in_the_background_then_keeps_the_model_warm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(embed, "KEEP_WARM_S", 0.05)
+    model = FakeModel()
+    embedder = FastEmbedder()
+    monkeypatch.setattr(embedder, "_load", lambda: model)
+    task = embedder.start_in_background()
+    await asyncio.sleep(0.3)
+    task.cancel()  # what the app does at shutdown
+    assert model.calls[0] == ["warm up"]
+    assert ["keep warm"] in model.calls
